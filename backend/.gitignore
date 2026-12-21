@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Testing
+coverage/
+
+# Build files
+dist/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Private keys
+*.pem
+*.key
