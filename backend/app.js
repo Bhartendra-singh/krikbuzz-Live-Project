@@ -1,9 +1,17 @@
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
 
+// Import routes
+import authRoutes from "./routes/authRoutes.js";
+
 const app = express();
+
+// ========================================
+// SECURITY MIDDLEWARE
+// ========================================
 
 // Security headers
 app.use(helmet());
@@ -17,41 +25,85 @@ app.use(
   })
 );
 
+// ========================================
+// BODY PARSERS
+// ========================================
+
 // Parse JSON request body
 app.use(express.json({ limit: "100kb" }));
 
 // Parse URL encoded data
-app.use(express.urlencoded({ extended: true }));
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: "100kb",
+  })
+);
 
-// HTTP request logging
+// ========================================
+// REQUEST LOGGING
+// ========================================
+
 if (process.env.NODE_ENV === "development") {
   app.use(morgan("dev"));
 }
 
-// Root route
+// ========================================
+// ROOT ROUTE
+// ========================================
+
 app.get("/", (req, res) => {
   res.status(200).json({
     message: "Krikbuzz Live API is running",
   });
 });
 
-// Mandatory health check API
+// ========================================
+// MANDATORY HEALTH CHECK API
+// ========================================
+
 app.get("/api/health", (req, res) => {
   res.status(200).json({
     status: "ok",
   });
 });
 
-// Application routes will be added here
+// ========================================
+// M1 - AUTHENTICATION ROUTES
+// ========================================
 
-// Handle undefined routes
+app.use("/api/auth", authRoutes);
+
+// ========================================
+// M2 - MATCH ROUTES (Upcoming)
+// ========================================
+
+// ========================================
+// M4 - PREDICTION ROUTES (Upcoming)
+// ========================================
+
+// ========================================
+// M5 - CHAT ROUTES (Upcoming)
+// ========================================
+
+// ========================================
+// M6 - AI ROUTES (Upcoming)
+// ========================================
+
+// ========================================
+// HANDLE UNDEFINED ROUTES
+// ========================================
+
 app.use((req, res) => {
   res.status(404).json({
     message: "Route not found",
   });
 });
 
-// Global error handler
+// ========================================
+// GLOBAL ERROR HANDLER
+// ========================================
+
 app.use((err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
@@ -63,9 +115,11 @@ app.use((err, req, res, next) => {
 
   res.status(statusCode).json({
     message:
-      statusCode === 500
+      statusCode >= 500
         ? "Internal server error"
-        : err.message,
+        : err.type === "entity.parse.failed"
+          ? "Invalid JSON format"
+          : err.message,
   });
 });
 
