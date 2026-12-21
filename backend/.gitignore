@@ -23,3 +23,12 @@ Thumbs.db
 # Private keys
 *.pem
 *.key
+
+# Prisma generated client
+/generated/prisma/
+
+# AI development tools
+.agents/
+.claude/
+.windsurf/
+skills-lock.json

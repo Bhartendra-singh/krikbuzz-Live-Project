@@ -1,0 +1,211 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+// ========================================
+// KRIKBUZZ LIVE - DATABASE SCHEMA
+// ========================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ========================================
+// ENUMS
+// ========================================
+
+enum Role {
+  FAN
+  ADMIN
+}
+
+enum MatchStatus {
+  UPCOMING
+  LIVE
+  COMPLETED
+}
+
+enum ExtraType {
+  NONE
+  WIDE
+  NO_BALL
+  BYE
+  LEG_BYE
+}
+
+enum PredictionBucket {
+  ZERO_TO_FIVE @map("0-5")
+  SIX_TO_TEN   @map("6-10")
+  ELEVEN_PLUS  @map("11+")
+}
+
+// ========================================
+// M1 - USER AUTHENTICATION AND ROLES
+// ========================================
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(FAN)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  predictions       Prediction[]
+  chatMessages      ChatMessage[]
+  pushSubscriptions PushSubscription[]
+}
+
+// ========================================
+// M2 - MATCH
+// ========================================
+
+model Match {
+  id             String      @id
+  teamA          String
+  teamB          String
+  totalOvers     Int         @default(5)
+  status         MatchStatus @default(UPCOMING)
+  currentInnings Int         @default(1)
+  currentRound   Int         @default(1)
+  lastSeq        Int         @default(0)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  innings      Innings[]
+  chatMessages ChatMessage[]
+}
+
+// ========================================
+// M2 - INNINGS AND SCOREBOARD
+// ========================================
+
+model Innings {
+  id          String   @id @default(uuid())
+  matchId     String
+  round       Int
+  number      Int
+  battingTeam String
+  bowlingTeam String
+  runs        Int      @default(0)
+  wickets     Int      @default(0)
+  legalBalls  Int      @default(0)
+  target      Int?
+  isCompleted Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // G2 - AI Generated Innings Highlights
+  highlights String[] @default([])
+
+  match       Match        @relation(fields: [matchId], references: [id])
+  balls       Ball[]
+  predictions Prediction[]
+
+  @@unique([matchId, round, number])
+}
+
+// ========================================
+// M2, M3 AND M6 - BALL BY BALL LIVE FEED
+// ========================================
+
+model Ball {
+  id         String    @id @default(uuid())
+  matchId    String
+  round      Int
+  inningsNo  Int
+  seq        Int
+  overNumber Int
+  ballNumber Int
+  batsman    String
+  bowler     String
+  runs       Int       @default(0)
+  extraRuns  Int       @default(0)
+  extraType  ExtraType @default(NONE)
+  isWicket   Boolean   @default(false)
+  isLegal    Boolean   @default(true)
+
+  // Scoreboard after this delivery
+  totalRuns    Int
+  totalWickets Int
+  legalBalls   Int
+
+  // M6 - AI Commentary
+  commentary String?
+
+  createdAt DateTime @default(now())
+
+  innings Innings @relation(fields: [matchId, round, inningsNo], references: [matchId, round, number])
+
+  @@unique([matchId, seq])
+  @@index([matchId, round, inningsNo, seq])
+}
+
+// ========================================
+// M4 - PREDICTIONS AND LEADERBOARD
+// ========================================
+
+model Prediction {
+  id         String           @id @default(uuid())
+  userId     String
+  matchId    String
+  round      Int
+  inningsNo  Int
+  overNumber Int
+  bucket     PredictionBucket
+  actualRuns Int?
+  points     Int?
+  isSettled  Boolean          @default(false)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id])
+  innings Innings @relation(fields: [matchId, round, inningsNo], references: [matchId, round, number])
+
+  @@unique([userId, matchId, round, inningsNo, overNumber])
+  @@index([matchId, round, inningsNo, overNumber])
+  @@index([matchId, userId])
+}
+
+// ========================================
+// M5 - REAL TIME FAN CHAT
+// ========================================
+
+model ChatMessage {
+  id        String   @id @default(uuid())
+  userId    String
+  matchId   String
+  text      String   @db.Text
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id])
+  match Match @relation(fields: [matchId], references: [id])
+
+  @@index([matchId, createdAt])
+  @@index([userId, createdAt])
+}
+
+// ========================================
+// BONUS - PUSH NOTIFICATIONS
+// ========================================
+
+model PushSubscription {
+  id        String   @id @default(uuid())
+  userId    String
+  endpoint  String   @unique @db.Text
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
