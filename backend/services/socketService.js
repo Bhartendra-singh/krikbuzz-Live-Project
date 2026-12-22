@@ -10,6 +10,15 @@ import {
   simulatorEvents,
 } from "./simulatorService.js";
 
+import {
+  publishEvent,
+  initializeRedisService,
+} from "./redisService.js";
+
+import {
+  isRedisConfigured,
+} from "../config/redis.js";
+
 // ========================================
 // WEBSOCKET CONFIGURATION
 // ========================================
@@ -22,6 +31,8 @@ const MAX_BUFFER_SIZE = 4 * 1024 * 1024;
 
 const MAX_QUEUE_SIZE = 1000;
 
+const RECOVERY_INTERVAL = 1000;
+
 // ========================================
 // CREATE WEBSOCKET SERVER
 // ========================================
@@ -32,6 +43,11 @@ const wss = new WebSocketServer({
 });
 
 let heartbeatTimer = null;
+
+let recoveryTimer = null;
+
+let recoveryRunning = false;
+
 let initialized = false;
 
 // ========================================
@@ -47,7 +63,7 @@ function isValidSequence(value) {
 }
 
 // ========================================
-// SEND EVENT TO A SINGLE CLIENT
+// SEND EVENT TO SINGLE CLIENT
 // ========================================
 
 function sendEvent(client, event) {
@@ -55,18 +71,16 @@ function sendEvent(client, event) {
     return false;
   }
 
-  // Prevent excessive memory usage
-  // caused by slow clients
+  // Backpressure protection
 
   if (client.bufferedAmount > MAX_BUFFER_SIZE) {
     client.terminate();
+
     return false;
   }
 
   try {
     client.send(JSON.stringify(event));
-
-    // Update latest sent ball sequence
 
     if (event.type === "ball") {
       client.lastSeq = event.seq;
@@ -93,6 +107,7 @@ function sendEvent(client, event) {
 function queueEvent(client, event) {
   if (client.pendingEvents.length >= MAX_QUEUE_SIZE) {
     client.terminate();
+
     return;
   }
 
@@ -104,7 +119,10 @@ function queueEvent(client, event) {
 // ========================================
 
 async function replayMissedBalls(client) {
-  if (client.isReplaying) {
+  if (
+    client.isReplaying ||
+    client.readyState !== WebSocket.OPEN
+  ) {
     return;
   }
 
@@ -123,13 +141,13 @@ async function replayMissedBalls(client) {
       }
 
       for (const ball of balls) {
-        // Prevent duplicate delivery
+        // Prevent duplicates
 
         if (ball.seq <= client.lastSeq) {
           continue;
         }
 
-        // Ensure correct sequence order
+        // Verify correct ordering
 
         if (ball.seq !== client.lastSeq + 1) {
           throw new Error(
@@ -144,13 +162,11 @@ async function replayMissedBalls(client) {
         }
       }
 
-      // No more replay batches remaining
-
       if (balls.length < REPLAY_BATCH_SIZE) {
         break;
       }
 
-      // Allow other clients to be processed
+      // Give other connections processing time
 
       await new Promise((resolve) => {
         setImmediate(resolve);
@@ -159,7 +175,7 @@ async function replayMissedBalls(client) {
 
     client.isReplaying = false;
 
-    // Deliver events received during replay
+    // Process live events received during replay
 
     const pendingEvents =
       client.pendingEvents.splice(0);
@@ -184,7 +200,7 @@ async function replayMissedBalls(client) {
 }
 
 // ========================================
-// DELIVER EVENT WITH ORDERING
+// ORDERED EVENT DELIVERY
 // ========================================
 
 function deliverEvent(client, event) {
@@ -192,16 +208,16 @@ function deliverEvent(client, event) {
     return;
   }
 
-  // Store incoming live events during replay
+  // Queue events while replay is running
 
   if (client.isReplaying) {
     queueEvent(client, event);
+
     return;
   }
 
   if (event.type === "ball") {
-
-    // Ignore duplicate or older balls
+    // Ignore duplicate deliveries
 
     if (event.seq <= client.lastSeq) {
       return;
@@ -222,10 +238,10 @@ function deliverEvent(client, event) {
 }
 
 // ========================================
-// BROADCAST TO ALL MATCH CLIENTS
+// LOCAL WEBSOCKET BROADCAST
 // ========================================
 
-export function broadcastEvent(event) {
+function broadcastLocal(event) {
   for (const client of wss.clients) {
     if (
       client.readyState === WebSocket.OPEN &&
@@ -237,7 +253,35 @@ export function broadcastEvent(event) {
 }
 
 // ========================================
-// HANDLE NEW WEBSOCKET CONNECTION
+// GLOBAL BROADCAST
+// LOCAL CLIENTS + REDIS PUB/SUB
+// ========================================
+
+export function broadcastEvent(event) {
+  // Broadcast immediately to local clients
+
+  broadcastLocal(event);
+
+  // Publish to other server instances
+
+  if (isRedisConfigured) {
+    void publishEvent(event);
+  }
+}
+
+// ========================================
+// HANDLE EVENTS FROM OTHER SERVERS
+// ========================================
+
+function handleRedisEvent(event) {
+  // Only broadcast locally.
+  // Do not publish the event back to Redis.
+
+  broadcastLocal(event);
+}
+
+// ========================================
+// HANDLE NEW CLIENT CONNECTION
 // ========================================
 
 function handleConnection(
@@ -245,8 +289,6 @@ function handleConnection(
   matchId,
   since
 ) {
-  // Client-specific information
-
   client.matchId = matchId;
 
   client.lastSeq = since;
@@ -258,7 +300,7 @@ function handleConnection(
   client.pendingEvents = [];
 
   // ======================================
-  // HANDLE CLIENT HEARTBEAT
+  // HEARTBEAT RESPONSE
   // ======================================
 
   client.on("pong", () => {
@@ -266,7 +308,7 @@ function handleConnection(
   });
 
   // ======================================
-  // HANDLE DISCONNECTION
+  // CLIENT DISCONNECTION
   // ======================================
 
   client.on("close", () => {
@@ -274,17 +316,17 @@ function handleConnection(
 
     if (process.env.NODE_ENV === "development") {
       console.log(
-        `Client disconnected | Match: ${matchId}`
+        `[WebSocket] Client disconnected`
       );
 
       console.log(
-        `Connected clients: ${wss.clients.size}`
+        `Active clients: ${wss.clients.size}`
       );
     }
   });
 
   // ======================================
-  // HANDLE CLIENT ERRORS
+  // CLIENT ERROR HANDLER
   // ======================================
 
   client.on("error", (error) => {
@@ -302,7 +344,7 @@ function handleConnection(
 
   if (process.env.NODE_ENV === "development") {
     console.log(
-      `Client connected | Match: ${matchId}`
+      `[WebSocket] Connected to ${matchId}`
     );
 
     console.log(
@@ -310,11 +352,11 @@ function handleConnection(
     );
 
     console.log(
-      `Connected clients: ${wss.clients.size}`
+      `Active clients: ${wss.clients.size}`
     );
   }
 
-  // Replay missed deliveries before live events
+  // Recover missed deliveries
 
   void replayMissedBalls(client);
 }
@@ -326,11 +368,9 @@ function handleConnection(
 function startHeartbeat() {
   heartbeatTimer = setInterval(() => {
     for (const client of wss.clients) {
-
-      // Remove inactive connections
-
       if (!client.isAlive) {
         client.terminate();
+
         continue;
       }
 
@@ -343,6 +383,57 @@ function startHeartbeat() {
   }, HEARTBEAT_INTERVAL);
 
   heartbeatTimer.unref();
+}
+
+// ========================================
+// AUTOMATIC MISSED BALL RECOVERY
+// ========================================
+
+function startRecoveryMonitor() {
+  recoveryTimer = setInterval(async () => {
+    if (
+      recoveryRunning ||
+      wss.clients.size === 0
+    ) {
+      return;
+    }
+
+    recoveryRunning = true;
+
+    try {
+      // Fetch latest committed sequence
+
+      const match = await getMatchById(
+        MATCH_ID
+      );
+
+      if (!match) {
+        return;
+      }
+
+      for (const client of wss.clients) {
+        if (
+          client.readyState === WebSocket.OPEN &&
+          client.matchId === MATCH_ID &&
+          !client.isReplaying &&
+          client.lastSeq < match.lastSeq
+        ) {
+          void replayMissedBalls(client);
+        }
+      }
+
+    } catch (error) {
+      console.error(
+        "Recovery monitor error:",
+        error.message
+      );
+
+    } finally {
+      recoveryRunning = false;
+    }
+  }, RECOVERY_INTERVAL);
+
+  recoveryTimer.unref();
 }
 
 // ========================================
@@ -362,7 +453,7 @@ function rejectConnection(socket, status) {
 // ========================================
 
 function registerSimulatorEvents() {
-  // Live delivery
+  // Live ball delivery
 
   simulatorEvents.on("ball", (ball) => {
     broadcastEvent(ball);
@@ -391,7 +482,7 @@ function registerSimulatorEvents() {
     }
   );
 
-  // Wicket notification
+  // Wicket event
 
   simulatorEvents.on("wicket", (ball) => {
     broadcastEvent({
@@ -457,12 +548,22 @@ function registerSimulatorEvents() {
 // INITIALIZE WEBSOCKET SERVER
 // ========================================
 
-export function initializeWebSocket(server) {
+export async function initializeWebSocket(
+  server
+) {
   if (initialized) {
     return;
   }
 
+  // Initialize Redis subscription
+
+  await initializeRedisService(
+    handleRedisEvent
+  );
+
   initialized = true;
+
+  // Handle HTTP to WebSocket upgrade
 
   server.on(
     "upgrade",
@@ -483,7 +584,7 @@ export function initializeWebSocket(server) {
         const sinceParam =
           url.searchParams.get("since") ?? "0";
 
-        // Validate endpoint
+        // Validate WebSocket endpoint
 
         if (url.pathname !== "/ws") {
           rejectConnection(
@@ -527,7 +628,7 @@ export function initializeWebSocket(server) {
           return;
         }
 
-        // Prevent invalid future sequences
+        // Reject future sequence numbers
 
         if (since > 0) {
           const match = await getMatchById(
@@ -548,7 +649,7 @@ export function initializeWebSocket(server) {
           return;
         }
 
-        // Upgrade HTTP connection to WebSocket
+        // Upgrade connection
 
         wss.handleUpgrade(
           request,
@@ -574,15 +675,31 @@ export function initializeWebSocket(server) {
     }
   );
 
+  // Register event listeners
+
   registerSimulatorEvents();
+
+  // Start heartbeat monitoring
 
   startHeartbeat();
 
-  console.log("WebSocket server initialized");
+  // Start missed delivery recovery
+
+  startRecoveryMonitor();
+
+  console.log(
+    "WebSocket server initialized"
+  );
+
+  console.log(
+    isRedisConfigured
+      ? "Distributed WebSocket mode enabled"
+      : "Single-server WebSocket mode enabled"
+  );
 }
 
 // ========================================
-// GET ACTIVE CLIENT COUNT
+// GET CONNECTED CLIENT COUNT
 // ========================================
 
 export function getConnectedClients(
@@ -603,7 +720,7 @@ export function getConnectedClients(
 }
 
 // ========================================
-// CLOSE WEBSOCKET SERVER
+// GRACEFUL WEBSOCKET SHUTDOWN
 // ========================================
 
 export function closeWebSocket() {
@@ -611,6 +728,12 @@ export function closeWebSocket() {
     clearInterval(heartbeatTimer);
 
     heartbeatTimer = null;
+  }
+
+  if (recoveryTimer) {
+    clearInterval(recoveryTimer);
+
+    recoveryTimer = null;
   }
 
   for (const client of wss.clients) {
