@@ -1,17 +1,44 @@
 {
   "name": "backend",
   "version": "1.0.0",
+  "description": "Krikbuzz Live - Real-time cricket match centre with WebSockets, AI commentary, predictions and fan chat",
   "main": "server.js",
   "type": "module",
+  "private": true,
   "scripts": {
     "start": "tsx server.js",
     "dev": "tsx watch server.js",
-    "test": "node --test"
+    "build": "prisma generate",
+    "db:generate": "prisma generate",
+    "db:validate": "prisma validate",
+    "db:format": "prisma format",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:status": "prisma migrate status",
+    "db:studio": "prisma studio",
+    "db:test": "tsx test-db.js",
+    "admin:create": "tsx scripts/createAdmin.js",
+    "test": "node --import tsx --test \"tests/*.test.js\"",
+    "test:load": "tsx tests/loadTest.js",
+    "test:game": "node --import tsx --test tests/game.test.js",
+    "test:api": "node --import tsx --test tests/api.test.js",
+    "test:socket": "node --import tsx --test tests/socket.test.js",
+    "test:ai": "node --import tsx --test tests/ai.test.js",
+    "security:audit": "npm audit"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "cricket",
+    "realtime",
+    "websocket",
+    "redis",
+    "postgresql",
+    "prisma",
+    "artificial-intelligence",
+    "express",
+    "nodejs"
+  ],
+  "author": "Bhartendra Singh",
   "license": "ISC",
-  "description": "",
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
@@ -21,10 +48,12 @@
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.6",
     "helmet": "^9.0.0",
+    "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
     "morgan": "^1.12.1",
     "pg": "^8.23.1",
     "tsx": "^4.23.16",
+    "web-push": "^4.0.0",
     "ws": "^8.23.4"
   },
   "devDependencies": {
@@ -33,6 +62,9 @@
   "overrides": {
     "@prisma/config": {
       "effect": "3.22.1"
+    },
+    "prisma": {
+      "mysql2": "3.25.0"
     }
   }
 }
