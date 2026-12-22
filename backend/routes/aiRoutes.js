@@ -1,10 +1,6 @@
 import express from "express";
 
 import {
-  rateLimit,
-} from "express-rate-limit";
-
-import {
   askMatchQuestion,
 } from "../controllers/aiController.js";
 
@@ -12,32 +8,57 @@ import {
   protect,
 } from "../middleware/authMiddleware.js";
 
+import {
+  checkAIRateLimit,
+} from "../services/rateLimitService.js";
+
 const router = express.Router();
 
 // ========================================
-// AI REQUEST RATE LIMITER
+// DISTRIBUTED AI RATE LIMIT MIDDLEWARE
 // ========================================
 
-const aiRateLimiter = rateLimit({
-  windowMs: 60 * 1000,
+const aiRateLimiter = async (
+  req,
+  res,
+  next
+) => {
+  try {
+    const userId = req.user.id;
 
-  limit: 15,
+    // Check distributed rate limit
 
-  standardHeaders: true,
+    const result = await checkAIRateLimit(
+      userId
+    );
 
-  legacyHeaders: false,
+    // Set remaining request limit header
 
-  // Apply rate limit per authenticated user
+    res.set(
+      "X-RateLimit-Remaining",
+      String(result.remaining)
+    );
 
-  keyGenerator: (req) => {
-    return req.user.id;
-  },
+    next();
 
-  message: {
-    message:
-      "Too many AI requests. Please try again later.",
-  },
-});
+  } catch (error) {
+    // Handle rate limit exceeded
+
+    if (error.status === 429) {
+      res.set(
+        "Retry-After",
+        String(error.retryAfter || 1)
+      );
+
+      res.set(
+        "X-RateLimit-Remaining",
+        "0"
+      );
+    }
+
+    next(error);
+  }
+};
 
 // ========================================
 // M6 - ASK THE MATCH
