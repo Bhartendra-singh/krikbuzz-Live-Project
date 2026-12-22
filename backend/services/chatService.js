@@ -13,25 +13,19 @@ import {
   broadcastEvent,
 } from "./socketService.js";
 
+import {
+  checkChatRateLimit,
+} from "./rateLimitService.js";
+
 // ========================================
 // CHAT CONFIGURATION
 // ========================================
 
 const MAX_MESSAGE_LENGTH = 500;
 
-const RATE_LIMIT_WINDOW = 10000;
-
-const MAX_MESSAGES = 5;
-
 const DEFAULT_CHAT_LIMIT = 50;
 
 const MAX_CHAT_LIMIT = 100;
-
-// ========================================
-// RATE LIMIT STORAGE
-// ========================================
-
-const messageAttempts = new Map();
 
 // ========================================
 // CUSTOM ERROR HANDLER
@@ -57,10 +51,15 @@ function validateMessage(text) {
     );
   }
 
+  // Normalize message and remove
+  // invisible characters
+
   const cleanedText = text
     .normalize("NFKC")
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
     .trim();
+
+  // Prevent empty messages
 
   if (!cleanedText) {
     throw createError(
@@ -68,6 +67,8 @@ function validateMessage(text) {
       400
     );
   }
+
+  // Validate message length
 
   if (cleanedText.length > MAX_MESSAGE_LENGTH) {
     throw createError(
@@ -78,82 +79,6 @@ function validateMessage(text) {
 
   return cleanedText;
 }
-
-// ========================================
-// SLIDING WINDOW RATE LIMITER
-// ========================================
-
-function checkRateLimit(userId) {
-  const now = Date.now();
-
-  const windowStart = now - RATE_LIMIT_WINDOW;
-
-  // Get previous message timestamps
-
-  const attempts = messageAttempts.get(userId) ?? [];
-
-  // Remove expired timestamps
-
-  const recentAttempts = attempts.filter(
-    (timestamp) => timestamp > windowStart
-  );
-
-  // Check request limit
-
-  if (recentAttempts.length >= MAX_MESSAGES) {
-    const retryAfter = Math.ceil(
-      (
-        recentAttempts[0] +
-        RATE_LIMIT_WINDOW -
-        now
-      ) / 1000
-    );
-
-    const error = createError(
-      "Maximum 5 messages allowed per 10 seconds",
-      429
-    );
-
-    error.retryAfter = retryAfter;
-
-    throw error;
-  }
-
-  // Register current attempt
-
-  recentAttempts.push(now);
-
-  messageAttempts.set(
-    userId,
-    recentAttempts
-  );
-}
-
-// ========================================
-// CLEANUP EXPIRED RATE LIMIT ENTRIES
-// ========================================
-
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
-
-  for (const [userId, attempts] of messageAttempts) {
-    const recentAttempts = attempts.filter(
-      (timestamp) =>
-        timestamp > now - RATE_LIMIT_WINDOW
-    );
-
-    if (recentAttempts.length === 0) {
-      messageAttempts.delete(userId);
-    } else {
-      messageAttempts.set(
-        userId,
-        recentAttempts
-      );
-    }
-  }
-}, 30000);
-
-cleanupTimer.unref();
 
 // ========================================
 // FORMAT CHAT MESSAGE
@@ -186,7 +111,9 @@ export async function sendChatMessage({
   matchId,
   text,
 }) {
-  // Validate authenticated user
+  // ======================================
+  // VALIDATE AUTHENTICATED USER
+  // ======================================
 
   if (!userId) {
     throw createError(
@@ -195,7 +122,9 @@ export async function sendChatMessage({
     );
   }
 
-  // Validate match ID
+  // ======================================
+  // VALIDATE MATCH ID
+  // ======================================
 
   if (matchId !== MATCH_ID) {
     throw createError(
@@ -204,15 +133,22 @@ export async function sendChatMessage({
     );
   }
 
-  // Validate message content
+  // ======================================
+  // VALIDATE MESSAGE CONTENT
+  // ======================================
 
   const cleanedText = validateMessage(text);
 
-  // Apply sliding window rate limit
+  // ======================================
+  // DISTRIBUTED RATE LIMITING
+  // MAXIMUM 5 MESSAGES PER 10 SECONDS
+  // ======================================
 
-  checkRateLimit(userId);
+  await checkChatRateLimit(userId);
 
-  // Check whether match exists
+  // ======================================
+  // VERIFY MATCH EXISTS
+  // ======================================
 
   const match = await getMatchById(matchId);
 
@@ -231,7 +167,7 @@ export async function sendChatMessage({
     cleanedText
   );
 
-  // AI provider unavailable
+  // AI service unavailable
 
   if (moderation.unavailable) {
     throw createError(
@@ -240,7 +176,7 @@ export async function sendChatMessage({
     );
   }
 
-  // Block abusive messages
+  // Reject abusive messages
 
   if (!moderation.allowed) {
     throw createError(
@@ -275,7 +211,7 @@ export async function sendChatMessage({
     });
 
   // ======================================
-  // FORMAT RESPONSE
+  // FORMAT MESSAGE
   // ======================================
 
   const message = formatChatMessage(
@@ -283,7 +219,7 @@ export async function sendChatMessage({
   );
 
   // ======================================
-  // REAL-TIME WEBSOCKET BROADCAST
+  // WEBSOCKET + REDIS BROADCAST
   // ======================================
 
   broadcastEvent({
@@ -293,6 +229,18 @@ export async function sendChatMessage({
 
     message,
   });
+
+  // ======================================
+  // DEVELOPMENT LOGGING
+  // ======================================
+
+  if (process.env.NODE_ENV === "development") {
+    console.log(
+      `[Chat] Message saved | ` +
+      `Match: ${matchId} | ` +
+      `Message ID: ${message.id}`
+    );
+  }
 
   return message;
 }
@@ -314,7 +262,7 @@ export async function getChatHistory(
     );
   }
 
-  // Validate limit
+  // Validate message limit
 
   if (
     !Number.isInteger(limit) ||
@@ -327,6 +275,8 @@ export async function getChatHistory(
     );
   }
 
+  // Check match existence
+
   const match = await getMatchById(matchId);
 
   if (!match) {
@@ -336,7 +286,9 @@ export async function getChatHistory(
     );
   }
 
-  // Retrieve latest messages
+  // ======================================
+  // FETCH MESSAGES FROM DATABASE
+  // ======================================
 
   const messages =
     await prisma.chatMessage.findMany({
