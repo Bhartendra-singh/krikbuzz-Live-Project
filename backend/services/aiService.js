@@ -295,6 +295,13 @@ function getCommentaryOptions(ball) {
 export async function generateCommentary(ball) {
   const options = getCommentaryOptions(ball);
 
+    if (process.env.AI_AUTO_COMMENTARY === "false") {
+    return {
+      commentary: options[ball.seq % options.length],
+      aiGenerated: false,
+    };
+  }
+
   const prompt = `
     You are a professional cricket commentator.
 
