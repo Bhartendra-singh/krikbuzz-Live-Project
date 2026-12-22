@@ -1,27 +1,74 @@
 import "dotenv/config";
+
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
 
-// Import routes
+// ========================================
+// IMPORT ROUTES
+// ========================================
+
 import authRoutes from "./routes/authRoutes.js";
 
+import matchRoutes from "./routes/matchRoutes.js";
+
+import predictionRoutes from "./routes/predictionRoutes.js";
+
+import chatRoutes from "./routes/chatRoutes.js";
+
+import aiRoutes from "./routes/aiRoutes.js";
+
+import pushRoutes from "./routes/pushRoutes.js";
+
+// ========================================
+// INITIALIZE EXPRESS APPLICATION
+// ========================================
+
 const app = express();
+
+// Disable Express identification
+
+app.disable("x-powered-by");
+
+// Disable automatic ETag generation
+
+app.disable("etag");
 
 // ========================================
 // SECURITY MIDDLEWARE
 // ========================================
 
-// Security headers
 app.use(helmet());
 
-// CORS configuration
+// ========================================
+// CORS CONFIGURATION
+// ========================================
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    origin:
+      process.env.CLIENT_URL ||
+      "http://localhost:5173",
+
+    methods: [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "OPTIONS",
+    ],
+
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+    ],
+
+    exposedHeaders: [
+      "Retry-After",
+      "X-RateLimit-Remaining",
+    ],
   })
 );
 
@@ -29,10 +76,12 @@ app.use(
 // BODY PARSERS
 // ========================================
 
-// Parse JSON request body
-app.use(express.json({ limit: "100kb" }));
+app.use(
+  express.json({
+    limit: "100kb",
+  })
+);
 
-// Parse URL encoded data
 app.use(
   express.urlencoded({
     extended: true,
@@ -41,7 +90,7 @@ app.use(
 );
 
 // ========================================
-// REQUEST LOGGING
+// HTTP REQUEST LOGGING
 // ========================================
 
 if (process.env.NODE_ENV === "development") {
@@ -49,17 +98,29 @@ if (process.env.NODE_ENV === "development") {
 }
 
 // ========================================
-// ROOT ROUTE
+// PREVENT STALE API RESPONSES
+// ========================================
+
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+
+  next();
+});
+
+// ========================================
+// ROOT ENDPOINT
 // ========================================
 
 app.get("/", (req, res) => {
   res.status(200).json({
     message: "Krikbuzz Live API is running",
+    version: "1.0.0",
   });
 });
 
 // ========================================
-// MANDATORY HEALTH CHECK API
+// MANDATORY HEALTH CHECK ENDPOINT
+// GET /api/health
 // ========================================
 
 app.get("/api/health", (req, res) => {
@@ -69,33 +130,48 @@ app.get("/api/health", (req, res) => {
 });
 
 // ========================================
-// M1 - AUTHENTICATION ROUTES
+// M1 - AUTHENTICATION AND AUTHORIZATION
 // ========================================
 
 app.use("/api/auth", authRoutes);
 
 // ========================================
-// M2 - MATCH ROUTES (Upcoming)
+// M2 - MATCHES AND LIVE SCOREBOARD
+// M3 - BALL HISTORY AND REPLAY
 // ========================================
 
-// ========================================
-// M4 - PREDICTION ROUTES (Upcoming)
-// ========================================
+app.use("/api/matches", matchRoutes);
 
 // ========================================
-// M5 - CHAT ROUTES (Upcoming)
+// M4 - PREDICTIONS AND LEADERBOARD
 // ========================================
 
+app.use("/api/matches", predictionRoutes);
+
 // ========================================
-// M6 - AI ROUTES (Upcoming)
+// M5 - REAL-TIME FAN CHAT
 // ========================================
+
+app.use("/api/matches", chatRoutes);
+
+// ========================================
+// M6 - AI ASK THE MATCH
+// ========================================
+
+app.use("/api/matches", aiRoutes);
+
+// ========================================
+// BONUS - PUSH NOTIFICATIONS
+// ========================================
+
+app.use("/api/push", pushRoutes);
 
 // ========================================
 // HANDLE UNDEFINED ROUTES
 // ========================================
 
 app.use((req, res) => {
-  res.status(404).json({
+  return res.status(404).json({
     message: "Route not found",
   });
 });
@@ -109,18 +185,114 @@ app.use((err, req, res, next) => {
     return next(err);
   }
 
-  console.error(err.message);
+  // Development error logging
 
-  const statusCode = err.status || 500;
+  if (process.env.NODE_ENV === "development") {
+    console.error(
+      `[Error] ${req.method} ${req.path}`
+    );
 
-  res.status(statusCode).json({
+    console.error(err.message);
+  }
+
+  // --------------------------------------
+  // INVALID JSON FORMAT
+  // --------------------------------------
+
+  if (err.type === "entity.parse.failed") {
+    return res.status(400).json({
+      message: "Invalid JSON format",
+    });
+  }
+
+  // --------------------------------------
+  // REQUEST BODY TOO LARGE
+  // --------------------------------------
+
+  if (err.type === "entity.too.large") {
+    return res.status(413).json({
+      message: "Request body too large",
+    });
+  }
+
+  // --------------------------------------
+  // PRISMA UNIQUE CONSTRAINT ERROR
+  // --------------------------------------
+
+  if (err.code === "P2002") {
+    return res.status(409).json({
+      message: "Record already exists",
+    });
+  }
+
+  // --------------------------------------
+  // PRISMA RECORD NOT FOUND
+  // --------------------------------------
+
+  if (err.code === "P2025") {
+    return res.status(404).json({
+      message: "Record not found",
+    });
+  }
+
+  // --------------------------------------
+  // PRISMA FOREIGN KEY ERROR
+  // --------------------------------------
+
+  if (err.code === "P2003") {
+    return res.status(409).json({
+      message: "Invalid record reference",
+    });
+  }
+
+  // --------------------------------------
+  // RATE LIMIT ERROR
+  // --------------------------------------
+
+  if (err.status === 429) {
+    if (err.retryAfter) {
+      res.set(
+        "Retry-After",
+        String(err.retryAfter)
+      );
+    }
+
+    return res.status(429).json({
+      message: err.message || "Too many requests",
+    });
+  }
+
+  // --------------------------------------
+  // SERVICE UNAVAILABLE
+  // --------------------------------------
+
+  if (err.status === 503) {
+    return res.status(503).json({
+      message: "Service temporarily unavailable",
+    });
+  }
+
+  // --------------------------------------
+  // OTHER APPLICATION ERRORS
+  // --------------------------------------
+
+  const statusCode =
+    Number.isInteger(err.status) &&
+    err.status >= 400 &&
+    err.status <= 599
+      ? err.status
+      : 500;
+
+  return res.status(statusCode).json({
     message:
       statusCode >= 500
         ? "Internal server error"
-        : err.type === "entity.parse.failed"
-          ? "Invalid JSON format"
-          : err.message,
+        : err.message || "Request failed",
   });
 });
+
+// ========================================
+// EXPORT EXPRESS APPLICATION
+// ========================================
 
 export default app;
