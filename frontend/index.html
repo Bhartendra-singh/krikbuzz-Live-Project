@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+
+    <!-- Responsive viewport -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+
+    <!-- Application information -->
+    <title>Krikbuzz Live | Live Cricket Scores & AI Commentary</title>
+
+    <meta
+      name="description"
+      content="Experience live cricket scores, ball-by-ball AI commentary, match predictions, live leaderboards and real-time fan chat with Krikbuzz Live."
+    />
+
+    <meta name="author" content="Bhartendra Singh" />
+    <meta name="application-name" content="Krikbuzz Live" />
+
+    <!-- Theme configuration -->
+    <meta name="theme-color" content="#070b14" />
+    <meta name="color-scheme" content="dark light" />
+
+    <!-- Mobile application settings -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+
+    <meta
+      name="apple-mobile-web-app-title"
+      content="Krikbuzz Live"
+    />
+
+    <!-- Social sharing metadata -->
+    <meta property="og:type" content="website" />
+
+    <meta
+      property="og:title"
+      content="Krikbuzz Live | Real-Time Cricket Match Centre"
+    />
+
+    <meta
+      property="og:description"
+      content="Follow every delivery, predict the next over, compete with fans and explore AI-powered cricket insights."
+    />
+
+    <meta property="og:site_name" content="Krikbuzz Live" />
+
+    <!-- Font optimization -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+
+    <link
+      rel="preconnect"
+      href="https://fonts.gstatic.com"
+      crossorigin
+    />
+
+    <!-- Apply saved theme before React renders -->
+    <script>
+      (function () {
+        let theme = "dark";
+
+        try {
+          const savedTheme = localStorage.getItem("krikbuzz-theme");
+
+          if (savedTheme === "light" || savedTheme === "dark") {
+            theme = savedTheme;
+          }
+        } catch {
+          theme = "dark";
+        }
+
+        const root = document.documentElement;
+
+        root.classList.remove("dark", "light");
+        root.classList.add(theme);
+
+        root.style.colorScheme = theme;
+
+        const themeColor = document.querySelector(
+          'meta[name="theme-color"]'
+        );
+
+        if (themeColor) {
+          themeColor.setAttribute(
+            "content",
+            theme === "dark" ? "#070b14" : "#f4f7f6"
+          );
+        }
+      })();
+    </script>
+
+    <!-- Prevent white flash during initial loading -->
+    <style>
+      html {
+        background-color: #070b14;
+      }
+
+      html.light {
+        background-color: #f4f7f6;
+      }
+    </style>
+  </head>
+
+  <body>
+    <noscript>
+      Please enable JavaScript to use Krikbuzz Live.
+    </noscript>
+
+    <div id="root"></div>
+
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
