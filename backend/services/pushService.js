@@ -1,83 +1,49 @@
 import "dotenv/config";
-
 import * as webpush from "web-push";
-
 import prisma from "../config/db.js";
+import { simulatorEvents } from "./simulatorService.js";
 
-import {
-  simulatorEvents,
-} from "./simulatorService.js";
+// VAPID configuration
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY;
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT;
 
-// ========================================
-// VAPID CONFIGURATION
-// ========================================
-
-const VAPID_PUBLIC_KEY =
-  process.env.VAPID_PUBLIC_KEY;
-
-const VAPID_PRIVATE_KEY =
-  process.env.VAPID_PRIVATE_KEY;
-
-const VAPID_SUBJECT =
-  process.env.VAPID_SUBJECT;
-
-// ========================================
-// PUSH NOTIFICATION CONFIGURATION
-// ========================================
-
+// Notification settings
 const NOTIFICATION_TTL = 60;
-
 const NOTIFICATION_TIMEOUT = 10000;
-
 const BATCH_SIZE = 20;
 
 let pushInitialized = false;
 
-// ========================================
-// ALLOWED PUSH SERVICE HOSTS
-// ========================================
-
+// Supported push service providers
 const allowedPushHosts = new Set([
   "fcm.googleapis.com",
   "updates.push.services.mozilla.com",
   "web.push.apple.com",
 ]);
 
-// ========================================
-// CHECK VAPID CONFIGURATION
-// ========================================
-
+// Check if VAPID credentials are available
 export const isPushConfigured = Boolean(
   VAPID_PUBLIC_KEY &&
   VAPID_PRIVATE_KEY &&
   VAPID_SUBJECT
 );
 
-// ========================================
-// CREATE CUSTOM ERROR
-// ========================================
-
+// Create an error with HTTP status
 function createError(message, status) {
   const error = new Error(message);
-
   error.status = status;
 
   return error;
 }
 
-// ========================================
-// VALIDATE PUSH ENDPOINT
-// ========================================
-
+// Validate push notification endpoint
 function validateEndpoint(endpoint) {
   if (
     typeof endpoint !== "string" ||
     endpoint.length > 4096
   ) {
-    throw createError(
-      "Invalid push endpoint",
-      400
-    );
+    throw createError("Invalid push endpoint", 400);
   }
 
   let url;
@@ -85,10 +51,7 @@ function validateEndpoint(endpoint) {
   try {
     url = new URL(endpoint);
   } catch {
-    throw createError(
-      "Invalid push endpoint URL",
-      400
-    );
+    throw createError("Invalid push endpoint URL", 400);
   }
 
   const allowedHost =
@@ -104,49 +67,35 @@ function validateEndpoint(endpoint) {
     url.port ||
     url.hash
   ) {
-    throw createError(
-      "Unsupported push service endpoint",
-      400
-    );
+    throw createError("Unsupported push service endpoint", 400);
   }
 
   return url.href;
 }
 
-// ========================================
-// VALIDATE SUBSCRIPTION
-// ========================================
-
+// Validate browser subscription
 function validateSubscription(subscription) {
   if (
     !subscription ||
-    typeof subscription !== "object"
+    typeof subscription !== "object" ||
+    Array.isArray(subscription)
   ) {
-    throw createError(
-      "Push subscription is required",
-      400
-    );
+    throw createError("Push subscription is required", 400);
   }
 
   const { endpoint, keys } = subscription;
 
-  const validEndpoint = validateEndpoint(
-    endpoint
-  );
+  const validEndpoint = validateEndpoint(endpoint);
 
   if (
     !keys ||
     typeof keys.p256dh !== "string" ||
     typeof keys.auth !== "string"
   ) {
-    throw createError(
-      "Invalid subscription keys",
-      400
-    );
+    throw createError("Invalid subscription keys", 400);
   }
 
-  const base64UrlPattern =
-    /^[A-Za-z0-9_-]+={0,2}$/;
+  const base64UrlPattern = /^[A-Za-z0-9_-]+={0,2}$/;
 
   if (
     keys.p256dh.length > 100 ||
@@ -154,31 +103,18 @@ function validateSubscription(subscription) {
     !base64UrlPattern.test(keys.p256dh) ||
     !base64UrlPattern.test(keys.auth)
   ) {
-    throw createError(
-      "Invalid subscription key format",
-      400
-    );
+    throw createError("Invalid subscription key format", 400);
   }
 
-  const publicKey = Buffer.from(
-    keys.p256dh,
-    "base64url"
-  );
-
-  const authKey = Buffer.from(
-    keys.auth,
-    "base64url"
-  );
+  const publicKey = Buffer.from(keys.p256dh, "base64url");
+  const authKey = Buffer.from(keys.auth, "base64url");
 
   if (
     publicKey.length !== 65 ||
     publicKey[0] !== 4 ||
     authKey.length !== 16
   ) {
-    throw createError(
-      "Invalid subscription key length",
-      400
-    );
+    throw createError("Invalid subscription key length", 400);
   }
 
   return {
@@ -188,10 +124,7 @@ function validateSubscription(subscription) {
   };
 }
 
-// ========================================
-// GET VAPID PUBLIC KEY
-// ========================================
-
+// Get VAPID public key for frontend
 export function getVapidPublicKey() {
   if (!isPushConfigured || !pushInitialized) {
     throw createError(
@@ -203,19 +136,10 @@ export function getVapidPublicKey() {
   return VAPID_PUBLIC_KEY;
 }
 
-// ========================================
-// SAVE USER PUSH SUBSCRIPTION
-// ========================================
-
-export async function subscribeUser(
-  userId,
-  subscription
-) {
+// Save user's push subscription
+export async function subscribeUser(userId, subscription) {
   if (!userId) {
-    throw createError(
-      "Authentication required",
-      401
-    );
+    throw createError("Authentication required", 401);
   }
 
   if (!isPushConfigured || !pushInitialized) {
@@ -225,11 +149,8 @@ export async function subscribeUser(
     );
   }
 
-  const {
-    endpoint,
-    p256dh,
-    auth,
-  } = validateSubscription(subscription);
+  const { endpoint, p256dh, auth } =
+    validateSubscription(subscription);
 
   try {
     const savedSubscription =
@@ -248,9 +169,7 @@ export async function subscribeUser(
         },
       });
 
-    // Prevent subscription ownership changes
-    // through another user's request
-
+    // Prevent another user from claiming this subscription
     if (savedSubscription.userId !== userId) {
       throw createError(
         "Subscription belongs to another account",
@@ -258,8 +177,7 @@ export async function subscribeUser(
       );
     }
 
-    // Refresh subscription keys
-
+    // Update browser subscription keys
     await prisma.pushSubscription.updateMany({
       where: {
         id: savedSubscription.id,
@@ -277,37 +195,22 @@ export async function subscribeUser(
       subscribed: true,
       createdAt: savedSubscription.createdAt,
     };
-
   } catch (error) {
     if (error.code === "P2002") {
-      throw createError(
-        "Subscription already exists",
-        409
-      );
+      throw createError("Subscription already exists", 409);
     }
 
     throw error;
   }
 }
 
-// ========================================
-// REMOVE USER PUSH SUBSCRIPTION
-// ========================================
-
-export async function unsubscribeUser(
-  userId,
-  endpoint
-) {
+// Remove user's subscription
+export async function unsubscribeUser(userId, endpoint) {
   if (!userId) {
-    throw createError(
-      "Authentication required",
-      401
-    );
+    throw createError("Authentication required", 401);
   }
 
-  const validEndpoint = validateEndpoint(
-    endpoint
-  );
+  const validEndpoint = validateEndpoint(endpoint);
 
   await prisma.pushSubscription.deleteMany({
     where: {
@@ -321,18 +224,10 @@ export async function unsubscribeUser(
   };
 }
 
-// ========================================
-// SEND NOTIFICATION TO ONE SUBSCRIBER
-// ========================================
-
-async function sendNotification(
-  subscription,
-  payload
-) {
+// Send notification to a single subscriber
+async function sendNotification(subscription, payload) {
   try {
-    const endpoint = validateEndpoint(
-      subscription.endpoint
-    );
+    const endpoint = validateEndpoint(subscription.endpoint);
 
     const pushSubscription = {
       endpoint,
@@ -345,30 +240,22 @@ async function sendNotification(
 
     await webpush.sendNotification(
       pushSubscription,
-
       JSON.stringify(payload),
-
       {
         TTL: NOTIFICATION_TTL,
-
         timeout: NOTIFICATION_TIMEOUT,
-
         urgency: "high",
       }
     );
 
     return true;
-
   } catch (error) {
     // Remove expired subscriptions
-
-    if (
-      error.statusCode === 404 ||
-      error.statusCode === 410
-    ) {
+    if (error.statusCode === 404 || error.statusCode === 410) {
       await prisma.pushSubscription.deleteMany({
         where: {
           id: subscription.id,
+          updatedAt: subscription.updatedAt,
         },
       });
 
@@ -384,59 +271,37 @@ async function sendNotification(
   }
 }
 
-// ========================================
-// SEND WICKET NOTIFICATION
-// ========================================
-
-export async function sendWicketNotification(
-  ball
-) {
-  if (
-    !isPushConfigured ||
-    !pushInitialized ||
-    !ball.wicket
-  ) {
+// Send notification when a wicket falls
+export async function sendWicketNotification(ball) {
+  if (!isPushConfigured || !pushInitialized || !ball.wicket) {
     return;
   }
 
-  // Determine batting team
-
   const battingTeam =
-    ball.innings === 1
-      ? "India"
-      : "Australia";
-
-  // Create notification payload
+    ball.innings === 1 ? "India" : "Australia";
 
   const payload = {
-    title: "🏏 WICKET! - Krikbuzz Live",
+    title: "\u{1F3CF} WICKET! - Krikbuzz Live",
 
     body:
       `${ball.batter} is OUT! ` +
-      `${battingTeam} ` +
-      `${ball.score.runs}/` +
-      `${ball.score.wickets} ` +
+      `${battingTeam} ${ball.score.runs}/${ball.score.wickets} ` +
       `after ${ball.score.overs} overs.`,
 
     tag: `wicket-${ball.matchId}-${ball.seq}`,
 
     data: {
       matchId: ball.matchId,
-
       seq: ball.seq,
-
       type: "wicket",
-
       url: "/",
     },
   };
 
   let cursor;
-
   let delivered = 0;
 
-  // Process subscribers in batches
-
+  // Send notifications in batches of 20
   while (true) {
     const subscriptions =
       await prisma.pushSubscription.findMany({
@@ -446,15 +311,13 @@ export async function sendWicketNotification(
           id: "asc",
         },
 
-        ...(cursor
+        where: cursor
           ? {
-              where: {
-                id: {
-                  gt: cursor,
-                },
+              id: {
+                gt: cursor,
               },
             }
-          : {}),
+          : {},
       });
 
     if (subscriptions.length === 0) {
@@ -463,20 +326,16 @@ export async function sendWicketNotification(
 
     const results = await Promise.allSettled(
       subscriptions.map((subscription) =>
-        sendNotification(
-          subscription,
-          payload
-        )
+        sendNotification(subscription, payload)
       )
     );
 
     delivered += results.filter(
       (result) =>
-        result.status === "fulfilled" &&
-        result.value === true
+        result.status === "fulfilled" && result.value === true
     ).length;
 
-    cursor = subscriptions.at(-1).id;
+    cursor = subscriptions[subscriptions.length - 1].id;
 
     if (subscriptions.length < BATCH_SIZE) {
       break;
@@ -485,16 +344,12 @@ export async function sendWicketNotification(
 
   if (process.env.NODE_ENV === "development") {
     console.log(
-      `[Push] ${delivered} notifications ` +
-      `accepted by push services`
+      `[Push] ${delivered} notifications accepted by push services`
     );
   }
 }
 
-// ========================================
-// INITIALIZE PUSH NOTIFICATION SERVICE
-// ========================================
-
+// Initialize push notification service
 export function initializePushService() {
   if (pushInitialized) {
     return true;
@@ -502,14 +357,11 @@ export function initializePushService() {
 
   if (!isPushConfigured) {
     console.warn(
-      "[Push] VAPID configuration missing. " +
-      "Push notifications disabled."
+      "VAPID credentials missing. Push notifications disabled."
     );
 
     return false;
   }
-
-  // Configure VAPID authentication
 
   webpush.setVapidDetails(
     VAPID_SUBJECT,
@@ -517,24 +369,19 @@ export function initializePushService() {
     VAPID_PRIVATE_KEY
   );
 
-  // Listen for wicket events
-
+  // Listen for wicket events from the simulator
   simulatorEvents.on("wicket", (ball) => {
-    sendWicketNotification(ball).catch(
-      (error) => {
-        console.error(
-          "Wicket notification error:",
-          error.message
-        );
-      }
-    );
+    sendWicketNotification(ball).catch((error) => {
+      console.error(
+        "Wicket notification error:",
+        error.message
+      );
+    });
   });
 
   pushInitialized = true;
 
-  console.log(
-    "Push notification service initialized"
-  );
+  console.log("Push notification service initialized");
 
   return true;
 }
