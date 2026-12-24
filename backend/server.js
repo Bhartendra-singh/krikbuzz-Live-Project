@@ -86,6 +86,12 @@ const IS_PRODUCTION = NODE_ENV === "production";
 
 const SHUTDOWN_TIMEOUT = 15000;
 
+// Enable simulator only on designated instances
+const SIMULATOR_ENABLED =
+  (process.env.SIMULATOR_ENABLED ?? "true")
+    .trim()
+    .toLowerCase() === "true";
+
 // ========================================
 // CREATE HTTP SERVER
 // ========================================
@@ -230,14 +236,28 @@ async function startServer() {
 
     initializePushService();
 
-    // STEP 8 - Initialize demo match
-    // and start automatic simulator
+// STEP 8 - Start HTTP server
+// Confirm port availability before simulation
 
-    await startSimulator();
+await listenServer();
 
-    // STEP 9 - Start HTTP server
+// STEP 9 - Start simulator on designated instance
 
-    await listenServer();
+if (SIMULATOR_ENABLED) {
+  await startSimulator();
+
+  console.log(
+    "[Simulator] Automatic simulation enabled"
+  );
+} else {
+  console.log(
+    "[Simulator] Automatic simulation disabled"
+  );
+
+  console.log(
+    "[Simulator] Receiving live events via Redis"
+  );
+}
 
     // Handle runtime server errors
 
