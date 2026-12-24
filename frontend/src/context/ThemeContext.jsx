@@ -1,10 +1,9 @@
-import { createContext, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+
+import { ThemeContext } from "./theme";
 import { STORAGE_KEYS, THEMES } from "@/constants/config";
 
-export const ThemeContext = createContext(null);
-
 export function ThemeProvider({ children }) {
-  // Get the theme applied when the page loaded
   const [theme, setTheme] = useState(() => {
     const isLight = document.documentElement.classList.contains(
       THEMES.LIGHT
@@ -15,7 +14,7 @@ export function ThemeProvider({ children }) {
 
   const isDark = theme === THEMES.DARK;
 
-  // Apply theme whenever it changes
+  // Apply selected theme
   useEffect(() => {
     const root = document.documentElement;
 
@@ -24,7 +23,6 @@ export function ThemeProvider({ children }) {
 
     root.style.colorScheme = theme;
 
-    // Update browser theme color
     const themeColor = document.querySelector(
       'meta[name="theme-color"]'
     );
@@ -36,7 +34,7 @@ export function ThemeProvider({ children }) {
       );
     }
 
-    // Remember user's theme preference
+    // Save theme preference
     try {
       localStorage.setItem(STORAGE_KEYS.THEME, theme);
     } catch {
@@ -44,7 +42,6 @@ export function ThemeProvider({ children }) {
     }
   }, [theme, isDark]);
 
-  // Switch between dark and light mode
   const toggleTheme = () => {
     setTheme((currentTheme) =>
       currentTheme === THEMES.DARK
