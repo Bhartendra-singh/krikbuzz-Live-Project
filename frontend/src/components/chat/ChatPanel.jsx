@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import {
   MessageCircle,
@@ -7,6 +12,7 @@ import {
   ShieldCheck,
   Loader2,
   Clock,
+  WifiOff,
 } from "lucide-react";
 
 import toast from "react-hot-toast";
@@ -19,9 +25,25 @@ import {
 import { getApiErrorMessage } from "@/services/api";
 import { DEFAULT_MATCH_ID } from "@/constants/config";
 
+// Monitor browser internet connectivity
+function subscribeToNetwork(callback) {
+  window.addEventListener("online", callback);
+  window.addEventListener("offline", callback);
+
+  return () => {
+    window.removeEventListener("online", callback);
+    window.removeEventListener("offline", callback);
+  };
+}
+
+// Get current browser network status
+function getNetworkStatus() {
+  return navigator.onLine;
+}
+
 // Get user's initials for avatar
 function getInitials(name) {
-  return name
+  return (name || "User")
     .trim()
     .split(/\s+/)
     .slice(0, 2)
@@ -44,7 +66,9 @@ function mergeMessages(oldMessages, newMessages) {
   const uniqueMessages = new Map();
 
   [...oldMessages, ...newMessages].forEach((message) => {
-    uniqueMessages.set(message.id, message);
+    if (message?.id == null) return;
+
+    uniqueMessages.set(String(message.id), message);
   });
 
   return Array.from(uniqueMessages.values())
@@ -52,7 +76,10 @@ function mergeMessages(oldMessages, newMessages) {
       const timeDifference =
         new Date(a.createdAt) - new Date(b.createdAt);
 
-      return timeDifference || a.id.localeCompare(b.id);
+      return (
+        timeDifference ||
+        String(a.id).localeCompare(String(b.id))
+      );
     })
     .slice(-100);
 }
@@ -64,6 +91,12 @@ function ChatPanel({
   liveMessages = [],
   isConnected = false,
 }) {
+  // Track browser connectivity
+  const isOnline = useSyncExternalStore(
+    subscribeToNetwork,
+    getNetworkStatus
+  );
+
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState("");
 
@@ -72,31 +105,46 @@ function ChatPanel({
   const [cooldown, setCooldown] = useState(0);
   const [error, setError] = useState("");
 
+  const [retryCount, setRetryCount] = useState(0);
+
   const chatRef = useRef(null);
   const shouldScroll = useRef(true);
+  const sendingRef = useRef(false);
 
   const maxLength = 500;
 
-  // Fetch previous chat messages
+  // Fetch chat history only when online
+  // Automatically reload after internet restoration
   useEffect(() => {
     let active = true;
 
     const fetchMessages = async () => {
+      // Prevent API requests while offline
+      if (!isOnline || !navigator.onLine) {
+        return;
+      }
+
       try {
         setLoading(true);
         setError("");
 
         const history = await getChatHistory(matchId);
 
-        if (active) {
-          setMessages((previous) =>
-            mergeMessages(previous, history)
-          );
-        }
+        if (!active) return;
+
+        setMessages((previous) =>
+          mergeMessages(
+            previous.filter(
+              (message) => message.matchId === matchId
+            ),
+            Array.isArray(history) ? history : []
+          )
+        );
       } catch (error) {
-        if (active) {
-          setError(getApiErrorMessage(error));
-        }
+        // Ignore stale requests and offline failures
+        if (!active || !navigator.onLine) return;
+
+        setError(getApiErrorMessage(error));
       } finally {
         if (active) {
           setLoading(false);
@@ -104,21 +152,40 @@ function ChatPanel({
       }
     };
 
-    fetchMessages();
+    if (isOnline) {
+      fetchMessages();
+    }
 
     return () => {
       active = false;
     };
-  }, [matchId]);
+  }, [matchId, isOnline, retryCount]);
 
   // Combine REST API messages with WebSocket messages
   const allMessages = mergeMessages(
-    messages.filter((message) => message.matchId === matchId),
-    liveMessages.filter((message) => message.matchId === matchId)
+    messages.filter(
+      (message) => message.matchId === matchId
+    ),
+    liveMessages.filter(
+      (message) => message.matchId === matchId
+    )
   );
 
   const latestMessageId =
     allMessages[allMessages.length - 1]?.id;
+
+  // Display correct connection status
+  const connectionLabel = !isOnline
+    ? "Offline"
+    : isConnected
+      ? "Live"
+      : "Connecting";
+
+  const connectionColor = !isOnline
+    ? "bg-red-500"
+    : isConnected
+      ? "bg-emerald-500"
+      : "bg-yellow-500";
 
   // Scroll to the latest message
   useEffect(() => {
@@ -143,12 +210,21 @@ function ChatPanel({
     shouldScroll.current = distanceFromBottom < 80;
   };
 
+  // Retry failed chat history request
+  const handleRetry = () => {
+    if (!isOnline || !navigator.onLine) return;
+
+    setRetryCount((previous) => previous + 1);
+  };
+
   // Rate limit countdown
   useEffect(() => {
     if (cooldown <= 0) return;
 
     const timer = setTimeout(() => {
-      setCooldown((previous) => previous - 1);
+      setCooldown((previous) =>
+        Math.max(0, previous - 1)
+      );
     }, 1000);
 
     return () => clearTimeout(timer);
@@ -158,6 +234,13 @@ function ChatPanel({
   const handleSend = async (event) => {
     event.preventDefault();
 
+    // Prevent message sending while offline
+    if (!isOnline || !navigator.onLine) {
+      toast.error("You are offline. Please reconnect.");
+      return;
+    }
+
+    // Authentication required
     if (!user) {
       onLogin?.();
       return;
@@ -165,11 +248,18 @@ function ChatPanel({
 
     const messageText = text.trim();
 
-    if (!messageText || sending || cooldown > 0) {
+    // Prevent empty and duplicate submissions
+    if (
+      !messageText ||
+      sending ||
+      sendingRef.current ||
+      cooldown > 0
+    ) {
       return;
     }
 
     try {
+      sendingRef.current = true;
       setSending(true);
 
       const message = await sendChatMessage(
@@ -187,6 +277,16 @@ function ChatPanel({
     } catch (error) {
       const status = error.response?.status;
 
+      // Connection lost during message submission
+      if (!navigator.onLine) {
+        toast.error(
+          "Connection lost. Check chat before resending."
+        );
+
+        return;
+      }
+
+      // Handle rate limiting
       if (status === 429) {
         const retryAfter = Number(
           error.response?.headers?.["retry-after"]
@@ -199,18 +299,28 @@ function ChatPanel({
         );
 
         toast.error("Too many messages. Please wait.");
-      } else if (status === 422) {
+      }
+
+      // Handle inappropriate messages
+      else if (status === 422) {
         toast.error(
           "Please keep the conversation respectful."
         );
-      } else if (status === 503) {
+      }
+
+      // Handle AI moderation provider failure
+      else if (status === 503) {
         toast.error(
           "Chat moderation is temporarily unavailable."
         );
-      } else {
+      }
+
+      // Handle other API errors
+      else {
         toast.error(getApiErrorMessage(error));
       }
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -226,12 +336,14 @@ function ChatPanel({
         border-b border-app p-5"
       >
         <div className="flex items-center gap-3">
-
           <div
             className="flex h-11 w-11 items-center
             justify-center rounded-xl bg-brand-soft"
           >
-            <MessageCircle size={23} className="text-brand" />
+            <MessageCircle
+              size={23}
+              className="text-brand"
+            />
           </div>
 
           <div>
@@ -246,20 +358,44 @@ function ChatPanel({
         </div>
 
         {/* Connection status */}
-        <div className="flex items-center gap-2">
+        <div
+          className="flex items-center gap-2"
+          role="status"
+        >
           <span
-            className={`h-2 w-2 rounded-full ${
-              isConnected
-                ? "bg-emerald-500"
-                : "bg-yellow-500"
-            }`}
+            className={`h-2 w-2 rounded-full ${connectionColor}`}
           />
 
           <span className="text-xs font-medium text-secondary">
-            {isConnected ? "Live" : "Connecting"}
+            {connectionLabel}
           </span>
         </div>
       </div>
+
+      {/* Offline information */}
+      {!isOnline && (
+        <div
+          role="status"
+          className="flex items-center gap-3
+          border-b border-app bg-yellow-500/10
+          px-5 py-3"
+        >
+          <WifiOff
+            size={17}
+            className="shrink-0 text-yellow-500"
+          />
+
+          <div>
+            <p className="text-xs font-semibold text-main">
+              You are offline
+            </p>
+
+            <p className="mt-1 text-xs text-secondary">
+              Chat will resume automatically when you reconnect.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Chat messages */}
       <div
@@ -271,59 +407,111 @@ function ChatPanel({
         className="h-[380px] space-y-5 overflow-y-auto p-5"
       >
         {/* Loading state */}
-        {loading && allMessages.length === 0 && (
-          <div className="space-y-6">
-            {[1, 2, 3, 4].map((item) => (
-              <div key={item} className="flex gap-3">
+        {isOnline &&
+          loading &&
+          allMessages.length === 0 && (
+            <div className="space-y-6">
+              {[1, 2, 3, 4].map((item) => (
+                <div
+                  key={item}
+                  className="flex gap-3"
+                >
+                  <div
+                    className="skeleton h-9 w-9
+                    shrink-0 rounded-full"
+                  />
 
-                <div className="skeleton h-9 w-9 shrink-0 rounded-full" />
+                  <div className="flex-1 space-y-2">
+                    <div className="skeleton h-3 w-24" />
 
-                <div className="flex-1 space-y-2">
-                  <div className="skeleton h-3 w-24" />
-                  <div className="skeleton h-10 w-4/5" />
+                    <div className="skeleton h-10 w-4/5" />
+                  </div>
                 </div>
+              ))}
+            </div>
+          )}
 
-              </div>
-            ))}
+        {/* History error */}
+        {isOnline && !loading && error && (
+          <div
+            role="alert"
+            className="flex flex-col items-center
+            gap-3 text-center"
+          >
+            <p className="text-sm text-[var(--danger)]">
+              {error}
+            </p>
+
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="btn-secondary"
+            >
+              Try Again
+            </button>
           </div>
         )}
 
-        {/* History error */}
-        {error && (
-          <p
-            role="alert"
-            className="text-center text-sm text-[var(--danger)]"
-          >
-            {error}
-          </p>
-        )}
-
-        {/* Empty chat */}
-        {!loading && !error && allMessages.length === 0 && (
+        {/* Offline empty state */}
+        {!isOnline && allMessages.length === 0 && (
           <div
             className="flex h-full flex-col items-center
             justify-center text-center"
           >
             <div
               className="mb-4 flex h-16 w-16 items-center
-              justify-center rounded-full bg-brand-soft"
+              justify-center rounded-full bg-yellow-500/10"
             >
-              <MessageCircle size={30} className="text-brand" />
+              <WifiOff
+                size={30}
+                className="text-yellow-500"
+              />
             </div>
 
             <h4 className="font-semibold text-main">
-              No messages yet
+              Chat is offline
             </h4>
 
             <p className="mt-2 text-sm text-muted">
-              Be the first fan to start the conversation.
+              Connect to the internet to load messages.
             </p>
           </div>
         )}
 
+        {/* Empty chat */}
+        {isOnline &&
+          !loading &&
+          !error &&
+          allMessages.length === 0 && (
+            <div
+              className="flex h-full flex-col items-center
+              justify-center text-center"
+            >
+              <div
+                className="mb-4 flex h-16 w-16 items-center
+                justify-center rounded-full bg-brand-soft"
+              >
+                <MessageCircle
+                  size={30}
+                  className="text-brand"
+                />
+              </div>
+
+              <h4 className="font-semibold text-main">
+                No messages yet
+              </h4>
+
+              <p className="mt-2 text-sm text-muted">
+                Be the first fan to start the conversation.
+              </p>
+            </div>
+          )}
+
         {/* Individual messages */}
         {allMessages.map((message) => {
-          const isOwnMessage = message.userId === user?.id;
+          const isOwnMessage =
+            message.userId === user?.id;
+
           const isAdmin = message.role === "ADMIN";
 
           return (
@@ -347,13 +535,15 @@ function ChatPanel({
 
               {/* Message content */}
               <div className="min-w-0 max-w-[80%]">
-
                 <div
                   className={`mb-1.5 flex flex-wrap items-center gap-2 ${
                     isOwnMessage ? "justify-end" : ""
                   }`}
                 >
-                  <span className="break-anywhere text-xs font-semibold text-main">
+                  <span
+                    className="break-anywhere text-xs
+                    font-semibold text-main"
+                  >
                     {isOwnMessage ? "You" : message.name}
                   </span>
 
@@ -384,7 +574,6 @@ function ChatPanel({
                 >
                   {message.text}
                 </div>
-
               </div>
             </div>
           );
@@ -393,7 +582,6 @@ function ChatPanel({
 
       {/* Chat input */}
       <div className="border-t border-app p-4">
-
         {user ? (
           <>
             {/* Rate limit warning */}
@@ -416,22 +604,40 @@ function ChatPanel({
               <input
                 type="text"
                 value={text}
-                onChange={(event) => setText(event.target.value)}
-                placeholder="Write a message..."
+                onChange={(event) =>
+                  setText(event.target.value)
+                }
+                placeholder={
+                  isOnline
+                    ? "Write a message..."
+                    : "You are offline"
+                }
                 aria-label="Chat message"
                 maxLength={maxLength}
-                disabled={sending}
-                className="form-input min-w-0 flex-1"
+                disabled={!isOnline || sending}
+                className="form-input min-w-0 flex-1
+                disabled:cursor-not-allowed disabled:opacity-60"
               />
 
               <button
                 type="submit"
                 aria-label="Send message"
-                disabled={!text.trim() || sending || cooldown > 0}
-                className="btn-primary h-12 w-12 shrink-0 p-0"
+                disabled={
+                  !isOnline ||
+                  !text.trim() ||
+                  sending ||
+                  cooldown > 0
+                }
+                className="btn-primary h-12 w-12 shrink-0 p-0
+                disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {sending ? (
-                  <Loader2 size={20} className="animate-spin" />
+                  <Loader2
+                    size={20}
+                    className="animate-spin"
+                  />
+                ) : !isOnline ? (
+                  <WifiOff size={20} />
                 ) : (
                   <Send size={20} />
                 )}
@@ -444,7 +650,10 @@ function ChatPanel({
               text-xs text-muted"
             >
               <div className="flex items-center gap-1.5">
-                <ShieldCheck size={14} className="text-brand" />
+                <ShieldCheck
+                  size={14}
+                  className="text-brand"
+                />
 
                 AI moderated chat
               </div>
@@ -463,12 +672,17 @@ function ChatPanel({
         ) : (
           <div className="text-center">
             <p className="mb-3 text-sm text-muted">
-              Sign in to join the fan conversation.
+              {isOnline
+                ? "Sign in to join the fan conversation."
+                : "Reconnect to join the fan conversation."}
             </p>
 
             <button
+              type="button"
               onClick={onLogin}
-              className="btn-primary w-full"
+              disabled={!isOnline}
+              className="btn-primary w-full
+              disabled:cursor-not-allowed disabled:opacity-50"
             >
               <LogIn size={18} />
 
@@ -476,7 +690,6 @@ function ChatPanel({
             </button>
           </div>
         )}
-
       </div>
     </section>
   );
