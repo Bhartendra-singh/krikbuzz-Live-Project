@@ -567,12 +567,27 @@ test("Invalid prediction bucket should return 400", async () => {
 // ========================================
 
 test("Duplicate prediction should return 409", async () => {
+  // Fetch the current prediction window
+
   const windowResponse = await request(
     "/api/matches/demo/prediction-window"
   );
 
+  assert.equal(
+    windowResponse.status,
+    200,
+    "Prediction window should be available"
+  );
+
   const window =
     windowResponse.data.predictionWindow;
+
+  assert.ok(
+    window,
+    "Prediction window must exist"
+  );
+
+  // Prepare prediction payload
 
   const prediction = {
     round: window.round,
@@ -580,6 +595,34 @@ test("Duplicate prediction should return 409", async () => {
     over: window.over,
     bucket: "6-10",
   };
+
+  // Match the exact prediction window
+
+  const predictionWhere = {
+    userId: testUserId,
+    matchId: "demo",
+    round: window.round,
+    inningsNo: window.innings,
+    overNumber: window.over,
+  };
+
+  // Ensure the test user has no prediction
+  // for this particular over
+
+  const initialCount =
+    await prisma.prediction.count({
+      where: predictionWhere,
+    });
+
+  assert.equal(
+    initialCount,
+    0,
+    "Test user already has a prediction for this over"
+  );
+
+  // ========================================
+  // FIRST PREDICTION
+  // ========================================
 
   const first = await request(
     "/api/matches/demo/predictions",
@@ -590,7 +633,17 @@ test("Duplicate prediction should return 409", async () => {
     }
   );
 
-  assert.equal(first.status, 201);
+  assert.equal(
+    first.status,
+    201,
+    `First prediction failed. Response: ${
+      JSON.stringify(first.data)
+    }`
+  );
+
+  // ========================================
+  // DUPLICATE PREDICTION
+  // ========================================
 
   const second = await request(
     "/api/matches/demo/predictions",
@@ -601,16 +654,40 @@ test("Duplicate prediction should return 409", async () => {
     }
   );
 
-  assert.equal(second.status, 409);
+  assert.equal(
+    second.status,
+    409,
+    `Expected duplicate prediction rejection. Response: ${
+      JSON.stringify(second.data)
+    }`
+  );
 
-  const count = await prisma.prediction.count({
-    where: {
-      userId: testUserId,
-      matchId: "demo",
-    },
-  });
+  // Verify that rejection is specifically
+  // caused by a duplicate prediction
 
-  assert.equal(count, 1);
+  assert.ok(
+    JSON.stringify(second.data).includes(
+      "You have already predicted this over"
+    ),
+    `Unexpected conflict reason: ${
+      JSON.stringify(second.data)
+    }`
+  );
+
+  // ========================================
+  // VERIFY DATABASE CONSISTENCY
+  // ========================================
+
+  const finalCount =
+    await prisma.prediction.count({
+      where: predictionWhere,
+    });
+
+  assert.equal(
+    finalCount,
+    1,
+    "Exactly one prediction should exist in the database"
+  );
 });
 
 // ========================================
