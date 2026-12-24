@@ -34,9 +34,9 @@ const calls = new Map([
     "0",
     [
       "Dot",
-      "dot ball",
-      "no run",
-      "no runs",
+      "Dot ball",
+      "No run",
+      "No runs",
     ],
   ],
 
@@ -44,9 +44,9 @@ const calls = new Map([
     "1",
     [
       "Single",
-      "single run",
-      "one run",
-      "a single",
+      "Single run",
+      "One run",
+      "A single",
     ],
   ],
 
@@ -54,8 +54,8 @@ const calls = new Map([
     "2",
     [
       "Double",
-      "double run",
-      "two runs",
+      "Two runs",
+      "Double run",
     ],
   ],
 
@@ -63,7 +63,7 @@ const calls = new Map([
     "3",
     [
       "Triple",
-      "three runs",
+      "Three runs",
     ],
   ],
 
@@ -71,8 +71,9 @@ const calls = new Map([
     "4",
     [
       "Four",
-      "four runs",
-      "boundary four",
+      "Four runs",
+      "Boundary four",
+      "A four",
     ],
   ],
 
@@ -80,8 +81,9 @@ const calls = new Map([
     "6",
     [
       "Six",
-      "six runs",
-      "a maximum",
+      "Six runs",
+      "A maximum",
+      "Maximum",
     ],
   ],
 
@@ -89,9 +91,10 @@ const calls = new Map([
     "W",
     [
       "Wicket",
-      "wicket falls",
-      "batter out",
-      "out",
+      "Wicket falls",
+      "Batter out",
+      "Out",
+      "A wicket",
     ],
   ],
 
@@ -99,8 +102,9 @@ const calls = new Map([
     "Wd",
     [
       "Wide",
-      "wide ball",
-      "wide delivery",
+      "Wide ball",
+      "Wide delivery",
+      "Wide called",
     ],
   ],
 
@@ -108,8 +112,9 @@ const calls = new Map([
     "Nb",
     [
       "No-ball",
-      "no ball",
-      "no-ball called",
+      "No ball",
+      "No-ball called",
+      "No ball called",
     ],
   ],
 ]);
@@ -133,7 +138,7 @@ function handleRateLimit(response) {
 
   const now = Date.now();
 
-  // Support retry-after seconds and HTTP dates
+  // Support seconds and HTTP dates
 
   const delay = /^\d+(?:\.\d+)?$/.test(raw)
     ? Math.ceil(Number(raw) * 1000)
@@ -162,20 +167,34 @@ function handleRateLimit(response) {
 // ========================================
 
 async function fetchCalls(items) {
-  // Check configuration and rate limit
+  // Check configuration and cooldown
 
   if (
     !isCloudflareConfigured ||
-    Date.now() < retryAt
+    Date.now() < retryAt ||
+    !items.length
   ) {
     return [];
   }
 
-  // Extract verified delivery labels
+  // ======================================
+  // BUILD VERIFIED COMMENTARY OPTIONS
+  // ======================================
 
-  const labels = items.map(
-    ({ code }) => calls.get(code)[0]
-  );
+  // Send two factual options per delivery.
+  // Only server-controlled phrases are used.
+
+  const options = items
+    .map(({ code }) =>
+      calls.get(code)
+        .slice(0, 2)
+        .join("|")
+    )
+    .join("\n");
+
+  // ======================================
+  // CLOUDFLARE API ENDPOINT
+  // ======================================
 
   const url =
     `https://api.cloudflare.com/client/v4/` +
@@ -183,7 +202,9 @@ async function fetchCalls(items) {
 
   const start = Date.now();
 
-  // Send request to Cloudflare Workers AI
+  // ======================================
+  // SEND AI REQUEST
+  // ======================================
 
   const response = await fetch(url, {
     method: "POST",
@@ -204,9 +225,13 @@ async function fetchCalls(items) {
           role: "user",
 
           content:
-            `Cricket: ${labels.join(",")}. ` +
-            "One factual call per line, in order. " +
-            "2 words each. No numbering.",
+            "Cricket commentary. " +
+            "Choose one exact phrase per row. " +
+            "Options are separated by |. " +
+            "Keep original row order. " +
+            "One chosen phrase per line. " +
+            "No numbering or extra text.\n" +
+            options,
         },
       ],
 
@@ -235,7 +260,7 @@ async function fetchCalls(items) {
   }
 
   // ======================================
-  // HANDLE API ERRORS
+  // HANDLE HTTP ERRORS
   // ======================================
 
   if (!response.ok) {
@@ -256,10 +281,14 @@ async function fetchCalls(items) {
 
   const result = data.result ?? data;
 
-  const choice = result.choices?.[0];
+  const choice =
+    result.choices?.[0] ??
+    data.choices?.[0];
 
-  const neurons =
-    (result.usage ?? data.usage)?.neurons;
+  const usage =
+    result.usage ?? data.usage;
+
+  const neurons = usage?.neurons;
 
   // ======================================
   // DEVELOPMENT MONITORING
@@ -289,26 +318,57 @@ async function fetchCalls(items) {
       choice.finish_reason !== "stop"
     )
   ) {
+    if (
+      process.env.NODE_ENV === "development"
+    ) {
+      console.warn(
+        "[Cloudflare AI] Incomplete response:",
+        choice?.finish_reason ?? "Unknown"
+      );
+    }
+
     return [];
   }
+
+  // ======================================
+  // EXTRACT COMMENTARY TEXT
+  // ======================================
 
   const text =
-    result.response ??
-    choice?.message?.content;
+    result.response ||
+    choice?.message?.content ||
+    "";
 
-  if (typeof text !== "string") {
+  if (
+    typeof text !== "string" ||
+    !text.trim()
+  ) {
     return [];
   }
 
-  // Separate commentary lines
+  // ======================================
+  // NORMALIZE RESPONSE LINES
+  // ======================================
 
   const lines = text
     .trim()
-    .split(/\r?\n/);
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 
   // Prevent incorrect delivery mapping
 
   if (lines.length !== items.length) {
+    if (
+      process.env.NODE_ENV === "development"
+    ) {
+      console.warn(
+        `[Cloudflare AI] Invalid batch format | ` +
+        `Expected: ${items.length} | ` +
+        `Received: ${lines.length}`
+      );
+    }
+
     return [];
   }
 
@@ -320,28 +380,34 @@ async function fetchCalls(items) {
 // ========================================
 
 function validateCommentary(code, line) {
-  if (typeof line !== "string") {
+  if (
+    typeof line !== "string" ||
+    !calls.has(code)
+  ) {
     return null;
   }
 
-  // Remove trailing punctuation
+  // Normalize harmless formatting differences
 
   const clean = line
     .trim()
+    .replace(/^[-*]\s+/, "")
+    .replace(/^\d+[.)]\s+/, "")
     .replace(/[.!]+$/, "")
-    .trim();
+    .trim()
+    .replace(/\s+/g, " ");
 
-  // Verify commentary against delivery code
+  // Match against verified phrases only
 
-  const valid = calls.get(code)?.some(
+  const verified = calls.get(code).find(
     (phrase) =>
       phrase.toLowerCase() ===
       clean.toLowerCase()
   );
 
-  // Reject hallucinated commentary
+  // Return canonical server-controlled text
 
-  return valid ? clean : null;
+  return verified ?? null;
 }
 
 // ========================================
@@ -369,10 +435,19 @@ async function flush(key) {
     lines = await fetchCalls(group.items);
 
   } catch (error) {
-    console.warn(
-      "[Cloudflare AI] Commentary error:",
-      error.message
-    );
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError"
+    ) {
+      console.warn(
+        "[Cloudflare AI] Request timed out"
+      );
+    } else {
+      console.warn(
+        "[Cloudflare AI] Commentary error:",
+        error.message
+      );
+    }
   }
 
   // ======================================
@@ -390,7 +465,9 @@ async function flush(key) {
 
       resolve(line);
 
-      // Development monitoring
+      // ==================================
+      // DEVELOPMENT MONITORING
+      // ==================================
 
       if (
         process.env.NODE_ENV === "development"
@@ -404,6 +481,19 @@ async function flush(key) {
               : "LOCAL FALLBACK"
           }`
         );
+
+        // Display rejected AI phrases
+        // without exposing credentials
+
+        if (!line && lines[index]) {
+          console.warn(
+            `[Commentary] Rejected phrase | ` +
+            `Code ${code} | ` +
+            `${JSON.stringify(
+              lines[index].slice(0, 100)
+            )}`
+          );
+        }
       }
     }
   );
@@ -418,7 +508,7 @@ export function queueCall(ball) {
 
   const code = String(ball?.code ?? "");
 
-  // Check configuration, delivery and cooldown
+  // Check configuration and cooldown
 
   if (
     !isCloudflareConfigured ||
@@ -439,10 +529,8 @@ export function queueCall(ball) {
   ]);
 
   return new Promise((resolve) => {
-    // Create queue if unavailable
-
     if (!queues.has(key)) {
-      // Automatically process incomplete batches
+      // Process incomplete batches automatically
 
       const timer = setTimeout(() => {
         void flush(key);
