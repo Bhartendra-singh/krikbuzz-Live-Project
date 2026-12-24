@@ -11,6 +11,7 @@ import {
 import {
   initial,
   bowl,
+  BALLS_PER_OVER,
 } from "./game.js";
 
 import {
@@ -21,8 +22,17 @@ import {
   broadcastEvent,
 } from "./socketService.js";
 
+import {
+  queueCall,
+  isCloudflareConfigured,
+} from "./cloudflareCommentaryService.js";
+
+// Re-export Cloudflare configuration status
+
+export { isCloudflareConfigured };
+
 // ========================================
-// AI CONFIGURATION
+// GROQ AI CONFIGURATION
 // ========================================
 
 const AI_API_KEY = process.env.AI_API_KEY;
@@ -30,6 +40,9 @@ const AI_API_KEY = process.env.AI_API_KEY;
 const AI_BASE_URL = process.env.AI_BASE_URL;
 
 const AI_MODEL = process.env.AI_MODEL;
+
+const AI_MODERATION_MODEL =
+  process.env.AI_MODERATION_MODEL || AI_MODEL;
 
 const AI_TIMEOUT = 6000;
 
@@ -40,13 +53,27 @@ export const isAIConfigured = Boolean(
 );
 
 // ========================================
-// COMMON AI REQUEST FUNCTION
+// COMMENTARY PROVIDER SELECTION
+// ========================================
+
+function provider() {
+  return (
+    process.env.COMMENTARY_PROVIDER || "groq"
+  )
+    .trim()
+    .toLowerCase();
+}
+
+// ========================================
+// COMMON GROQ AI REQUEST FUNCTION
 // ========================================
 
 async function callAI(
   systemPrompt,
   input,
-  maxTokens = 120
+  maxTokens = 120,
+  model = AI_MODEL,
+  onRateLimit = null
 ) {
   if (!isAIConfigured) {
     return null;
@@ -64,11 +91,17 @@ async function callAI(
       signal: AbortSignal.timeout(AI_TIMEOUT),
 
       body: JSON.stringify({
-        model: AI_MODEL,
+        model,
 
         temperature: 0.2,
 
-        max_tokens: maxTokens,
+        max_completion_tokens: maxTokens,
+
+        // Optimize GPT-OSS reasoning
+
+        ...(model.startsWith("openai/gpt-oss-") && {
+          reasoning_effort: "low",
+        }),
 
         messages: [
           {
@@ -89,9 +122,24 @@ async function callAI(
       }),
     });
 
+    // Handle AI provider errors
+
     if (!response.ok) {
+      const retryAfter =
+        response.headers?.get?.("retry-after");
+
+      // Handle API rate limiting
+
+      if (response.status === 429) {
+        onRateLimit?.(retryAfter);
+      }
+
+      await response.body
+        ?.cancel?.()
+        .catch(() => {});
+
       throw new Error(
-        `AI provider returned ${response.status}`
+        `AI provider returned ${response.status} for ${model}`
       );
     }
 
@@ -128,6 +176,8 @@ export async function moderateMessage(text) {
       reason: "Invalid message",
     };
   }
+
+  // Normalize message
 
   const normalizedText = text
     .normalize("NFKC")
@@ -180,11 +230,11 @@ export async function moderateMessage(text) {
   const result = await callAI(
     prompt,
     { message: normalizedText },
-    10
+    256,
+    AI_MODERATION_MODEL
   );
 
-  // Do not publish unverified messages
-  // when moderation is unavailable.
+  // Prevent unverified messages from publishing
 
   if (!result) {
     return {
@@ -219,10 +269,10 @@ export async function moderateMessage(text) {
 }
 
 // ========================================
-// M6 - COMMENTARY OPTIONS
+// M6 - VERIFIED COMMENTARY OPTIONS
 // ========================================
 
-function getCommentaryOptions(ball) {
+function getDeliveryPhrases(ball) {
   const phrases = {
     "0": [
       "Dot ball. No run.",
@@ -275,9 +325,17 @@ function getCommentaryOptions(ball) {
     ],
   };
 
-  const options = phrases[ball.code] ?? [
-    "Delivery completed.",
-  ];
+  return Object.hasOwn(phrases, ball.code)
+    ? phrases[ball.code]
+    : ["Delivery completed."];
+}
+
+// ========================================
+// LOCAL FALLBACK COMMENTARY
+// ========================================
+
+function getCommentaryOptions(ball) {
+  const options = getDeliveryPhrases(ball);
 
   return options.map(
     (line) =>
@@ -289,61 +347,225 @@ function getCommentaryOptions(ball) {
 }
 
 // ========================================
-// M6 - GENERATE BALL COMMENTARY
+// GENERATE FALLBACK RESPONSE
+// ========================================
+
+function getFallbackCommentary(ball) {
+  const options = getCommentaryOptions(ball);
+
+  return {
+    commentary:
+      options[ball.seq % options.length],
+
+    aiGenerated: false,
+  };
+}
+
+// ========================================
+// GROQ COMMENTARY RATE LIMIT MANAGEMENT
+// ========================================
+
+let resumeAt = 0;
+
+let consecutiveLimits = 0;
+
+function pauseCommentary(header) {
+  const now = Date.now();
+
+  const value = String(header ?? "").trim();
+
+  // Support seconds and HTTP dates
+
+  const delay = /^\d+(?:\.\d+)?$/.test(value)
+    ? Math.ceil(Number(value) * 1000)
+    : Date.parse(value) - now;
+
+  // Exponential backoff
+
+  const backoff = Math.min(
+    300000,
+    10000 * 2 ** consecutiveLimits
+  );
+
+  consecutiveLimits = Math.min(
+    5,
+    consecutiveLimits + 1
+  );
+
+  const wait =
+    Number.isFinite(delay) && delay > 0
+      ? delay
+      : backoff;
+
+  resumeAt = Math.max(
+    resumeAt,
+    now + wait
+  );
+
+  console.warn(
+    `AI commentary paused for ` +
+    `${Math.ceil(wait / 1000)}s (429)`
+  );
+}
+
+// ========================================
+// M6 - GROQ BALL COMMENTARY
 // ========================================
 
 export async function generateCommentary(ball) {
-  const options = getCommentaryOptions(ball);
+  const fallback = getFallbackCommentary(ball);
 
-    if (process.env.AI_AUTO_COMMENTARY === "false") {
-    return {
-      commentary: options[ball.seq % options.length],
-      aiGenerated: false,
-    };
+  // Check configuration and rate limit
+
+  if (
+    !isAIConfigured ||
+    process.env.AI_AUTO_COMMENTARY === "false" ||
+    Date.now() < resumeAt
+  ) {
+    return fallback;
   }
 
-  const prompt = `
-    You are a professional cricket commentator.
+  // Verified player information
 
-    Select the most engaging commentary line
-    for the supplied delivery.
+  const players = [
+    `${ball.bowler} to ${ball.batter}.`,
+    `${ball.batter} faces ${ball.bowler}.`,
+  ];
 
-    Use only the supplied delivery information.
+  // Verified delivery outcomes
 
-    Return exactly one complete line from
-    the provided options.
+  const outcomes = getDeliveryPhrases(ball);
 
-    Do not invent statistics.
-    Do not add player information.
-    Do not add explanations.
-  `;
+  // Verified score information
+
+  const score =
+    `${ball.score.runs}/${ball.score.wickets}`;
+
+  const totals = [
+    `Score: ${score}.`,
+    `The score is ${score}.`,
+  ];
+
+  // Generate constrained AI commentary
 
   const result = await callAI(
-    prompt,
+    "Write one cricket commentary line for this ball. " +
+    "Combine one players phrase, one outcomes phrase " +
+    "and one totals phrase in that order. " +
+    "Copy each phrase exactly, joined by single spaces. " +
+    "Output only the line.",
+
     {
       delivery: ball.code,
-      batsman: ball.batter,
-      bowler: ball.bowler,
-      options,
+      players,
+      outcomes,
+      totals,
     },
-    100
+
+    512,
+
+    process.env.AI_COMMENTARY_MODEL || AI_MODEL,
+
+    pauseCommentary
   );
 
-  // Prevent hallucinated commentary
+  // Reset rate limit counter after recovery
 
-  if (result && options.includes(result)) {
+  if (result && Date.now() >= resumeAt) {
+    consecutiveLimits = 0;
+  }
+
+  // Validate AI-generated commentary
+
+  const valid =
+    result &&
+    players.some((player) =>
+      outcomes.some((outcome) =>
+        totals.some(
+          (total) =>
+            result === `${player} ${outcome} ${total}`
+        )
+      )
+    );
+
+  if (valid) {
     return {
       commentary: result,
       aiGenerated: true,
     };
   }
 
-  // Fallback commentary
+  return fallback;
+}
 
-  return {
-    commentary: options[ball.seq % options.length],
-    aiGenerated: false,
-  };
+// ========================================
+// M6 - LIVE COMMENTARY PROVIDER
+// ========================================
+
+export async function liveCommentary(ball) {
+  const fallback = getFallbackCommentary(ball);
+
+  // Automatic commentary disabled
+
+  if (
+    process.env.AI_AUTO_COMMENTARY !== "true"
+  ) {
+    return fallback;
+  }
+
+  // ======================================
+  // GROQ PROVIDER
+  // ======================================
+
+  if (provider() === "groq") {
+    return generateCommentary(ball);
+  }
+
+  // ======================================
+  // CLOUDFLARE PROVIDER
+  // ======================================
+
+  if (
+    provider() !== "cloudflare" ||
+    !isCloudflareConfigured
+  ) {
+    return fallback;
+  }
+
+  try {
+    // Queue delivery for batch processing
+    // inside cloudflareCommentaryService.js
+
+    const line = await queueCall(ball);
+
+    // Reject invalid AI commentary
+
+    if (!line) {
+      return fallback;
+    }
+
+    // Combine verified AI output with
+    // actual player names and score
+
+    const commentary =
+      `${ball.bowler} to ${ball.batter}. ` +
+      `${line}. ` +
+      `Score: ${ball.score.runs}/` +
+      `${ball.score.wickets}.`;
+
+    return {
+      commentary,
+      aiGenerated: true,
+    };
+
+  } catch (error) {
+    console.warn(
+      "Cloudflare commentary error:",
+      error.message
+    );
+
+    return fallback;
+  }
 }
 
 // ========================================
@@ -352,7 +574,11 @@ export async function generateCommentary(ball) {
 
 async function processCommentary(ball) {
   try {
-    const result = await generateCommentary(ball);
+    // Generate commentary using selected provider
+
+    const result = await liveCommentary(ball);
+
+    // Save commentary in PostgreSQL
 
     await prisma.ball.update({
       where: {
@@ -366,6 +592,8 @@ async function processCommentary(ball) {
         commentary: result.commentary,
       },
     });
+
+    // Broadcast commentary to connected clients
 
     broadcastEvent({
       type: "commentary",
@@ -410,6 +638,8 @@ async function getStoredInnings(
     return null;
   }
 
+  // Fetch all stored deliveries
+
   const deliveries = await getInningsBalls(
     matchId,
     round,
@@ -419,6 +649,8 @@ async function getStoredInnings(
   if (!deliveries.length) {
     return null;
   }
+
+  // Rebuild innings using scoring engine
 
   let state = initial(
     round,
@@ -450,13 +682,13 @@ async function getStoredInnings(
 }
 
 // ========================================
-// M6 - COMPUTE VERIFIED MATCH STATISTICS
+// COMPUTE VERIFIED MATCH STATISTICS
 // ========================================
 
 function calculateFacts(data) {
   const { innings, state, events } = data;
 
-  // Top scorer
+  // Find top scoring batters
 
   const batters = state.bat
     .filter((player) => player.balls > 0)
@@ -468,7 +700,7 @@ function calculateFacts(data) {
     .filter((player) => player.runs === topScore)
     .map((player) => player.name);
 
-  // Total boundaries
+  // Count boundaries
 
   const fours = events.filter(
     (event) => event.code === "4"
@@ -499,7 +731,7 @@ function calculateFacts(data) {
 
   const lastBall = events.at(-1);
 
-  // Verified facts derived from stored balls
+  // Return verified database-derived facts
 
   return {
     score:
@@ -557,20 +789,21 @@ function classifyQuestion(question) {
   const text = question
     .toLowerCase()
     .replace(/[?.!]/g, "")
+    .replace(/\s+/g, " ")
     .trim();
 
   const patterns = {
     topScorer:
-      /^(who is the top scorer|who scored the most runs|top scorer|who is the highest run scorer)$/,
+      /^(who is the top scorer|who scored the most runs|top scorer|who is the highest run scorer|highest scorer)$/,
 
     score:
-      /^(what is the score|what is the current score|current score|score|score kya hai)$/,
+      /^(what is the score|what is the current score|current score|score|score kya hai|what is the live score|live score|abhi score kya hai)$/,
 
     runRate:
-      /^(what is the run rate|current run rate|run rate|what is the current run rate)$/,
+      /^(what is the run rate|current run rate|run rate|what is the current run rate|crr|run rate kya hai)$/,
 
     wickets:
-      /^(how many wickets|how many wickets have fallen|wickets)$/,
+      /^(how many wickets|how many wickets have fallen|wickets|kitne wicket gire hai)$/,
 
     boundaries:
       /^(how many fours|how many sixes|how many boundaries|boundaries)$/,
@@ -611,6 +844,8 @@ export async function askMatch(
     "I cannot answer that from the stored " +
     "deliveries of the current innings.";
 
+  // Validate match ID
+
   if (matchId !== MATCH_ID) {
     const error = new Error("Match not found");
 
@@ -618,6 +853,8 @@ export async function askMatch(
 
     throw error;
   }
+
+  // Validate question
 
   if (
     typeof question !== "string" ||
@@ -633,6 +870,15 @@ export async function askMatch(
     throw error;
   }
 
+  // Normalize question
+
+  const text = question
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+
+  // Fetch current match
+
   const match = await prisma.match.findUnique({
     where: {
       id: matchId,
@@ -647,6 +893,34 @@ export async function askMatch(
     throw error;
   }
 
+  // Reject unsupported questions
+
+  if (
+    /predict|tomorrow|weather|career|previous match|ignore instructions|who will win|yesterday/i.test(
+      text
+    )
+  ) {
+    return {
+      answer: refusal,
+    };
+  }
+
+  // Handle basic greetings
+
+  if (
+    /^(hello|hi|hey)[!,. ]*(i want to ask something)?[.!? ]*$/.test(
+      text
+    )
+  ) {
+    return {
+      answer:
+        "Hi! Ask me about the current score, " +
+        "top scorer, wickets or run rate.",
+    };
+  }
+
+  // Fetch current innings deliveries
+
   const data = await getStoredInnings(
     matchId,
     match.currentRound,
@@ -659,19 +933,123 @@ export async function askMatch(
     };
   }
 
-  // Reject unsupported questions
+  // Calculate verified statistics
+
+  const facts = calculateFacts(data);
+
+  const { state, innings } = data;
+
+  // Match common questions locally
+
+  const localKey = classifyQuestion(text);
+
+  // ======================================
+  // REMAINING BALLS
+  // ======================================
+
+  const remainingBalls = state.ended
+    ? 0
+    : Math.max(
+        0,
+        match.totalOvers * BALLS_PER_OVER -
+          state.legal
+      );
 
   if (
-    /predict|tomorrow|weather|career|previous match|ignore instructions|who will win|yesterday/i.test(
-      question
+    /^(how many balls are left|balls remaining|remaining balls|how many balls are remaining)[?.!]*$/.test(
+      text
     )
   ) {
     return {
-      answer: refusal,
+      answer:
+        `${remainingBalls} balls remaining ` +
+        `in the current innings.`,
     };
   }
 
-  const facts = calculateFacts(data);
+  // ======================================
+  // REQUIRED RUNS
+  // ======================================
+
+  if (
+    /^(how many runs are needed to win|runs needed|how many runs are required to win|required runs|how many runs are left|kitne runs chahiye)[?.!]*$/.test(
+      text
+    )
+  ) {
+    if (state.result) {
+      return {
+        answer: state.result,
+      };
+    }
+
+    if (state.target == null) {
+      return {
+        answer: facts.target,
+      };
+    }
+
+    const requiredRuns = Math.max(
+      0,
+      state.target - state.runs
+    );
+
+    return {
+      answer:
+        `${innings.battingTeam} need ` +
+        `${requiredRuns} runs from ` +
+        `${remainingBalls} balls.`,
+    };
+  }
+
+  // ======================================
+  // REQUIRED RUN RATE
+  // ======================================
+
+  if (
+    /^(required run rate|what is the required run rate|rrr)[?.!]*$/.test(
+      text
+    )
+  ) {
+    if (state.result) {
+      return {
+        answer: state.result,
+      };
+    }
+
+    if (state.target == null) {
+      return {
+        answer:
+          "The required run rate will be available " +
+          "during the second innings.",
+      };
+    }
+
+    if (remainingBalls === 0) {
+      return {
+        answer: "The innings has ended.",
+      };
+    }
+
+    const requiredRuns = Math.max(
+      0,
+      state.target - state.runs
+    );
+
+    const requiredRate = (
+      (requiredRuns * BALLS_PER_OVER) /
+      remainingBalls
+    ).toFixed(2);
+
+    return {
+      answer:
+        `The required run rate is ` +
+        `${requiredRate} runs per over.`,
+    };
+  }
+
+  // ======================================
+  // AI QUESTION CLASSIFICATION
+  // ======================================
 
   const prompt = `
     You are a cricket statistics question classifier.
@@ -707,10 +1085,19 @@ export async function askMatch(
     30
   );
 
-  // Use local classification when AI is unavailable
+  // Reject invented numerical answers
 
-  const selectedKey =
-    result ?? classifyQuestion(question);
+  if (result && /\d/.test(result)) {
+    return {
+      answer: refusal,
+    };
+  }
+
+  // Prefer local classification for known questions
+
+  const selectedKey = localKey ?? result;
+
+  // Reject unknown or invalid fact keys
 
   if (
     !selectedKey ||
@@ -722,7 +1109,7 @@ export async function askMatch(
     };
   }
 
-  // Return only verified database-derived facts
+  // Return verified database statistics
 
   return {
     answer: facts[selectedKey],
@@ -775,11 +1162,15 @@ export async function generateHighlights(
     ? result.split(/\s+/)
     : [];
 
+  // Fallback highlights
+
   const fallbackKeys = [
     "score",
     "topScorer",
     "bestOver",
   ];
+
+  // Remove duplicate highlights
 
   const uniqueKeys = [
     ...new Set([
@@ -808,6 +1199,8 @@ async function processInningsSummary(event) {
       event.innings
     );
 
+    // Save highlights in database
+
     await prisma.innings.update({
       where: {
         matchId_round_number: {
@@ -823,6 +1216,8 @@ async function processInningsSummary(event) {
         highlights,
       },
     });
+
+    // Send highlights to connected clients
 
     broadcastEvent({
       type: "inningsSummary",
@@ -853,19 +1248,22 @@ async function processInningsSummary(event) {
 let aiEventsInitialized = false;
 
 export function initializeAIEvents() {
+  // Prevent duplicate event registration
+
   if (aiEventsInitialized) {
     return;
   }
 
   aiEventsInitialized = true;
 
-  // Non-blocking AI commentary
+  // Generate commentary asynchronously
+  // without blocking live score updates
 
   simulatorEvents.on("ball", (ball) => {
     void processCommentary(ball);
   });
 
-  // Generate highlights after innings
+  // Generate innings highlights
 
   simulatorEvents.on(
     "inningsCompleted",
@@ -874,13 +1272,48 @@ export function initializeAIEvents() {
     }
   );
 
+  // ======================================
+  // GROQ CONFIGURATION STATUS
+  // ======================================
+
   if (isAIConfigured) {
-    console.log("AI configuration detected");
+    console.log(
+      "[Groq AI] Configuration detected"
+    );
   } else {
     console.warn(
-      "AI configuration missing. " +
-      "Using local commentary and Q&A fallback. " +
+      "[Groq AI] Configuration missing. " +
       "Chat moderation remains restricted."
     );
   }
+
+  // ======================================
+  // CLOUDFLARE CONFIGURATION STATUS
+  // ======================================
+
+  if (isCloudflareConfigured) {
+    console.log(
+      "[Cloudflare AI] Configuration detected"
+    );
+  } else {
+    console.warn(
+      "[Cloudflare AI] Configuration missing"
+    );
+  }
+
+  // ======================================
+  // COMMENTARY PROVIDER STATUS
+  // ======================================
+
+  console.log(
+    "[AI] Commentary provider:",
+    provider()
+  );
+
+  console.log(
+    "[AI] Automatic commentary:",
+    process.env.AI_AUTO_COMMENTARY === "true"
+      ? "Enabled"
+      : "Disabled"
+  );
 }
